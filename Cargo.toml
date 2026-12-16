@@ -1,0 +1,45 @@
+[package]
+name = "kaveri_grama"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "kaveri_grama"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "kaveri_grama"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { version = "0.20.1", features = ["wav"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { version = "0.20.1", features = ["wav", "android-native-activity"] }
+
+[package.metadata.android]
+package = "com.kaverigrama.rpg"
+apk_name = "kaveri_grama"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Kaveri Grama"
+
+[package.metadata.android.application.activity]
+orientation = "landscape"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
