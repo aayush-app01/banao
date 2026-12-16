@@ -1,0 +1,1195 @@
+use std::f32::consts::TAU;
+use std::path::Path;
+use std::sync::Arc;
+use bevy::audio::Volume;
+use bevy::prelude::*;
+use bevy::window::{PrimaryWindow, WindowResolution};
+
+// =========================================================
+// 1. AUDIO SYSTEM (Bell, Shehnai, Aarti & River Water)
+// =========================================================
+#[derive(Resource)]
+struct VillageAudioHandles {
+    temple_bell: Handle<AudioSource>,
+    wedding_shehnai: Handle<AudioSource>,
+    aarti_chime: Handle<AudioSource>,
+}
+
+#[derive(Component)]
+struct RiverAmbienceAudio;
+
+#[derive(Message, Clone, Copy)]
+enum PlaySoundEvent {
+    TempleBell,
+    WeddingShehnai,
+    AartiChime,
+}
+
+fn setup_procedural_audio(mut commands: Commands, mut audio_assets: ResMut<Assets<AudioSource>>) {
+    let handles = VillageAudioHandles {
+        temple_bell: audio_assets.add(AudioSource { bytes: Arc::from(synthesize_bell_wav(1.8, 520.0)) }),
+        wedding_shehnai: audio_assets.add(AudioSource { bytes: Arc::from(synthesize_shehnai_wav()) }),
+        aarti_chime: audio_assets.add(AudioSource { bytes: Arc::from(synthesize_bell_wav(2.2, 660.0)) }),
+    };
+    commands.insert_resource(handles);
+
+    let river_handle = audio_assets.add(AudioSource { bytes: Arc::from(synthesize_river_loop_wav()) });
+    commands.spawn((
+        RiverAmbienceAudio,
+        AudioPlayer::new(river_handle),
+        PlaybackSettings::LOOP.with_volume(Volume::Linear(0.02)),
+    ));
+}
+
+fn handle_sound_events(
+    mut commands: Commands,
+    mut events: MessageReader<PlaySoundEvent>,
+    handles: Option<Res<VillageAudioHandles>>,
+) {
+    let Some(handles) = handles else { return };
+    for ev in events.read() {
+        let (src, vol) = match ev {
+            PlaySoundEvent::TempleBell => (handles.temple_bell.clone(), 0.45),
+            PlaySoundEvent::WeddingShehnai => (handles.wedding_shehnai.clone(), 0.40),
+            PlaySoundEvent::AartiChime => (handles.aarti_chime.clone(), 0.50),
+        };
+        commands.spawn((
+            AudioPlayer::new(src),
+            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(vol)),
+        ));
+    }
+}
+
+fn update_river_water_volume(
+    q_player: Query<&Transform, With<ActivePlayer>>,
+    mut q_river_audio: Query<&mut AudioSink, With<RiverAmbienceAudio>>,
+) {
+    let Ok(player_tf) = q_player.single() else { return };
+    let dist_river = (player_tf.translation.x - (-38.0)).abs();
+    let dist_canal = (player_tf.translation.z - 24.0).abs();
+    let min_dist = dist_river.min(dist_canal + 8.0);
+    let vol = (1.0 - (min_dist / 45.0)).clamp(0.02, 0.35);
+    for mut sink in &mut q_river_audio {
+        sink.set_volume(Volume::Linear(vol));
+    }
+}
+
+fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        wav.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32760.0) as i16).to_le_bytes());
+    }
+    wav
+}
+
+fn synthesize_bell_wav(duration_sec: f32, base_freq: f32) -> Vec<u8> {
+    let sr = 22050u32;
+    let count = (sr as f32 * duration_sec) as usize;
+    let mut samples = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / sr as f32;
+        let env = (-t * 2.4).exp();
+        let sig = (TAU * base_freq * t).sin() * 0.55
+            + (TAU * base_freq * 2.01 * t).sin() * 0.25 * (-t * 1.5).exp()
+            + (-t * 40.0).exp() * 0.3;
+        samples.push(sig * env * 0.65);
+    }
+    encode_wav(&samples, sr)
+}
+
+fn synthesize_shehnai_wav() -> Vec<u8> {
+    let sr = 22050u32;
+    let notes = [523.25f32, 587.33, 659.25, 783.99, 880.00, 1046.50, 880.00, 783.99];
+    let note_dur = 0.50f32;
+    let mut samples = Vec::with_capacity((sr as f32 * note_dur * notes.len() as f32) as usize);
+    for &freq in &notes {
+        let n = (sr as f32 * note_dur) as usize;
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            let env = (t / 0.06).min(1.0) * ((note_dur - t) / 0.08).min(1.0);
+            let f = freq + (TAU * 5.5 * t).sin() * 4.0;
+            let tone = (TAU * f * t).sin() * 0.5 + (TAU * f * 2.0 * t).sin() * 0.25 + (TAU * f * 3.0 * t).sin() * 0.15;
+            samples.push(tone * env * 0.45);
+        }
+    }
+    encode_wav(&samples, sr)
+}
+
+fn synthesize_river_loop_wav() -> Vec<u8> {
+    let sr = 22050u32;
+    let count = sr as usize * 3;
+    let mut samples = Vec::with_capacity(count);
+    let mut seed: u32 = 123456789;
+    let mut lp = 0.0f32;
+    for i in 0..count {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = ((seed >> 16) as f32 / 32768.0) - 1.0;
+        lp = lp * 0.88 + noise * 0.12;
+        let flow = 0.75 + 0.25 * (TAU * (i as f32 / count as f32) * 2.0).sin();
+        samples.push(lp * flow * 0.5);
+    }
+    encode_wav(&samples, sr)
+}
+
+// =========================================================
+// 2. LANGUAGE & OPEN-WORLD DIALOGUE (Kannada / Hindi / English)
+// =========================================================
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
+enum AppLanguage {
+    Kannada,
+    Hindi,
+    English,
+}
+
+impl AppLanguage {
+    fn next(self) -> Self {
+        match self {
+            AppLanguage::Kannada => AppLanguage::Hindi,
+            AppLanguage::Hindi => AppLanguage::English,
+            AppLanguage::English => AppLanguage::Kannada,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            AppLanguage::Kannada => "Kannada",
+            AppLanguage::Hindi => "Hindi",
+            AppLanguage::English => "English",
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct WorldMessage {
+    text: Option<String>,
+}
+
+fn get_villager_dialogue(lang: AppLanguage, role: &str, temple_status: &str, is_married: bool, age: u8, kids: usize) -> String {
+    if is_married && kids > 0 && role == "Pujari" {
+        return match lang {
+            AppLanguage::Kannada => format!("ನಿಮ್ಮ {} ಮಕ್ಕಳೊಂದಿಗೆ ಕುಟುಂಬ ತುಂಬಾ ಸುಂದರವಾಗಿದೆ!", kids),
+            AppLanguage::Hindi => format!("आपके {} बच्चे और परिवार देखकर बहुत आनंद आया!", kids),
+            AppLanguage::English => format!("Lovely family with {} child(ren)! May God bless you.", kids),
+        };
+    }
+    if age < 13 {
+        return match lang {
+            AppLanguage::Kannada => "ಅಯ್ಯೋ ಪುಟ್ಟಾ! ಕಾಡು, ಗದ್ದೆ, ಮನೆ ಎಲ್ಲ ಕಡೆ ಆಟ ಆಡು!".to_string(),
+            AppLanguage::Hindi => "अरे छोटे! पूरे गांव, खेत, घरों और जंगल में घूमो!".to_string(),
+            AppLanguage::English => "Hey kiddo! Explore every house, field, and jungle!".to_string(),
+        };
+    }
+    match (lang, role) {
+        (AppLanguage::Kannada, "Pujari") => format!("ನಮಸ್ಕಾರ! ದೇವಸ್ಥಾನ {} ಇದೆ. ಹಳ್ಳಿಯಲ್ಲಿ ಎಲ್ಲಿ ಬೇಕಾದರೂ ಓಡಾಡಿ!", temple_status),
+        (AppLanguage::Hindi, "Pujari") => format!("आइए! मंदिर {} है। आप किसी के भी घर, खेत या जंगल में जा सकते हैं!", temple_status),
+        (AppLanguage::English, "Pujari") => format!("Namaskara! Temple is {}. Explore any house, field, or jungle!", temple_status),
+        (AppLanguage::Kannada, "Farmer") => "ಗದ್ದೆ ಮತ್ತು ಮನೆಗೆ ಬನ್ನಿ! ಎತ್ತಿನಗಾಡಿ ಓಡಿಸಿ ಅಥವಾ ವಸ್ತು ಎತ್ತಿಕೊಳ್ಳಿ.".to_string(),
+        (AppLanguage::Hindi, "Farmer") => "खेत और घर के अंदर आइए! बैलगाड़ी चलाओ या कोई भी चीज़ उठाओ।".to_string(),
+        _ => "Walk inside any house, explore jungle, ride Bullock Cart or pick up anything!".to_string(),
+    }
+}
+
+// =========================================================
+// 3. MOBILE TOUCH JOYSTICK + BUTTONS + KEYBOARD
+// =========================================================
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GameAction {
+    SwitchCharacter,
+    CycleSkin,
+    CycleHair,
+    CycleBody,
+    CycleDress,
+    CycleEyesBrows,
+    CycleMakeup,
+    AgeDown,
+    AgeUp,
+    StartShadi,
+    AddChild,
+    GrowChildren,
+    RingBell,
+    Interact,
+    GrabOrDrop,
+    ToggleFastTime,
+    SwitchLanguage,
+}
+
+#[derive(Resource, Default)]
+struct PendingActions(Vec<GameAction>);
+impl PendingActions {
+    fn has(&self, a: GameAction) -> bool { self.0.contains(&a) }
+}
+
+#[derive(Resource, Default)]
+struct VirtualJoystick {
+    touch_id: Option<u64>,
+    origin: Vec2,
+    axis: Vec2,
+}
+
+#[derive(Component)]
+struct JoystickKnob;
+
+fn spawn_mobile_controls_ui(mut commands: Commands) {
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(24.0),
+                bottom: Val::Px(24.0),
+                width: Val::Px(130.0),
+                height: Val::Px(130.0),
+                border: UiRect::all(Val::Px(2.0)),
+                border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(65.0))),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.10, 0.12, 0.16, 0.38)),
+            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.35)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(39.0),
+                    top: Val::Px(39.0),
+                    width: Val::Px(52.0),
+                    height: Val::Px(52.0),
+                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(26.0))),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.95, 0.80, 0.30, 0.72)),
+                JoystickKnob,
+            ));
+        });
+
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(18.0),
+            bottom: Val::Px(18.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(8.0),
+            align_items: AlignItems::FlexEnd,
+            ..default()
+        })
+        .with_children(|col| {
+            col.spawn(Node { column_gap: Val::Px(8.0), ..default() }).with_children(|row| {
+                spawn_touch_btn(row, "Child+", Color::srgba(0.20, 0.55, 0.45, 0.82), 66.0, 42.0, GameAction::AddChild);
+                spawn_touch_btn(row, "Grow", Color::srgba(0.25, 0.50, 0.65, 0.82), 62.0, 42.0, GameAction::GrowChildren);
+                spawn_touch_btn(row, "Bell", Color::srgba(0.75, 0.50, 0.12, 0.85), 60.0, 42.0, GameAction::RingBell);
+            });
+            col.spawn(Node { column_gap: Val::Px(8.0), ..default() }).with_children(|row| {
+                spawn_touch_btn(row, "Shadi", Color::srgba(0.78, 0.18, 0.28, 0.88), 70.0, 52.0, GameAction::StartShadi);
+                spawn_touch_btn(row, "Grab", Color::srgba(0.85, 0.45, 0.10, 0.90), 74.0, 52.0, GameAction::GrabOrDrop);
+                spawn_touch_btn(row, "Talk/Ride", Color::srgba(0.16, 0.48, 0.82, 0.90), 86.0, 52.0, GameAction::Interact);
+            });
+        });
+
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(14.0),
+            top: Val::Px(14.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
+            align_items: AlignItems::FlexEnd,
+            ..default()
+        })
+        .with_children(|col| {
+            col.spawn(Node { column_gap: Val::Px(6.0), ..default() }).with_children(|row| {
+                spawn_touch_btn(row, "Switch", Color::srgba(0.22, 0.24, 0.30, 0.82), 64.0, 34.0, GameAction::SwitchCharacter);
+                spawn_touch_btn(row, "Time>>", Color::srgba(0.35, 0.28, 0.55, 0.82), 64.0, 34.0, GameAction::ToggleFastTime);
+                spawn_touch_btn(row, "Lang", Color::srgba(0.18, 0.45, 0.35, 0.82), 54.0, 34.0, GameAction::SwitchLanguage);
+            });
+            col.spawn(Node { column_gap: Val::Px(5.0), ..default() }).with_children(|row| {
+                spawn_touch_btn(row, "Skin", Color::srgba(0.28, 0.25, 0.24, 0.80), 48.0, 32.0, GameAction::CycleSkin);
+                spawn_touch_btn(row, "Hair", Color::srgba(0.28, 0.25, 0.24, 0.80), 48.0, 32.0, GameAction::CycleHair);
+                spawn_touch_btn(row, "Body", Color::srgba(0.28, 0.25, 0.24, 0.80), 48.0, 32.0, GameAction::CycleBody);
+                spawn_touch_btn(row, "Dress", Color::srgba(0.45, 0.22, 0.28, 0.80), 52.0, 32.0, GameAction::CycleDress);
+            });
+            col.spawn(Node { column_gap: Val::Px(5.0), ..default() }).with_children(|row| {
+                spawn_touch_btn(row, "Eyes", Color::srgba(0.28, 0.25, 0.24, 0.80), 48.0, 32.0, GameAction::CycleEyesBrows);
+                spawn_touch_btn(row, "Makeup", Color::srgba(0.55, 0.20, 0.35, 0.80), 62.0, 32.0, GameAction::CycleMakeup);
+                spawn_touch_btn(row, "Age-", Color::srgba(0.22, 0.35, 0.48, 0.82), 48.0, 32.0, GameAction::AgeDown);
+                spawn_touch_btn(row, "Age+", Color::srgba(0.22, 0.35, 0.48, 0.82), 48.0, 32.0, GameAction::AgeUp);
+            });
+        });
+}
+
+fn spawn_touch_btn(parent: &mut ChildSpawnerCommands, label: &str, bg: Color, w: f32, h: f32, action: GameAction) {
+    parent
+        .spawn((
+            Node {
+                width: Val::Px(w),
+                height: Val::Px(h),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(10.0))),
+                ..default()
+            },
+            BackgroundColor(bg),
+            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.35)),
+            children![(Text::new(label), TextFont { font_size: FontSize::Px(13.0), ..default() }, TextColor(Color::WHITE))],
+        ))
+        .observe(move |mut ev: On<PointerPress>, mut actions: ResMut<PendingActions>| {
+            actions.0.push(action);
+            ev.propagate(false);
+        });
+}
+
+fn collect_keyboard_actions(keys: Res<ButtonInput<KeyCode>>, mut actions: ResMut<PendingActions>) {
+    let map = [
+        (KeyCode::Tab, GameAction::SwitchCharacter),
+        (KeyCode::Digit1, GameAction::CycleSkin),
+        (KeyCode::Digit2, GameAction::CycleHair),
+        (KeyCode::Digit3, GameAction::CycleBody),
+        (KeyCode::Digit4, GameAction::CycleDress),
+        (KeyCode::Digit5, GameAction::CycleEyesBrows),
+        (KeyCode::Digit6, GameAction::CycleMakeup),
+        (KeyCode::Digit7, GameAction::AgeDown),
+        (KeyCode::Digit8, GameAction::AgeUp),
+        (KeyCode::KeyM, GameAction::StartShadi),
+        (KeyCode::KeyF, GameAction::AddChild),
+        (KeyCode::KeyG, GameAction::GrowChildren),
+        (KeyCode::KeyB, GameAction::RingBell),
+        (KeyCode::KeyE, GameAction::Interact),
+        (KeyCode::KeyP, GameAction::GrabOrDrop),
+        (KeyCode::KeyT, GameAction::ToggleFastTime),
+        (KeyCode::KeyL, GameAction::SwitchLanguage),
+    ];
+    for (k, a) in map {
+        if keys.just_pressed(k) { actions.0.push(a); }
+    }
+}
+
+fn update_virtual_joystick(
+    touches: Res<Touches>,
+    q_window: Query<&Window, With<PrimaryWindow>>,
+    mut joystick: ResMut<VirtualJoystick>,
+    mut q_knob: Query<&mut Node, With<JoystickKnob>>,
+) {
+    let Ok(win) = q_window.single() else { return };
+    if joystick.touch_id.is_none() {
+        for touch in touches.iter_just_pressed() {
+            let p = touch.position();
+            if p.x < win.width() * 0.42 && p.y > win.height() * 0.42 {
+                joystick.touch_id = Some(touch.id());
+                joystick.origin = p;
+                break;
+            }
+        }
+    }
+    if let Some(id) = joystick.touch_id {
+        if let Some(touch) = touches.get_pressed(id) {
+            let delta = (touch.position() - joystick.origin) / 52.0;
+            joystick.axis = if delta.length() > 1.0 { delta.normalize() } else { delta };
+        } else {
+            joystick.touch_id = None;
+            joystick.axis = Vec2::ZERO;
+        }
+    }
+    for mut knob in &mut q_knob {
+        knob.left = Val::Px(39.0 + joystick.axis.x * 36.0);
+        knob.top = Val::Px(39.0 + joystick.axis.y * 36.0);
+    }
+}
+
+fn clear_pending_actions(mut actions: ResMut<PendingActions>) { actions.0.clear(); }
+
+// =========================================================
+// 4. CHARACTER CUSTOMIZATION (Male & Female, Age 5-45)
+// =========================================================
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gender { Male, Female }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AgeStage { Child, Teen, YoungAdult, Mature }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BodyType { Slim, Average, Athletic }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HairStyle { ClassicShort, TraditionalBun, JasmineBraid }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SouthIndianDress { VeshtiAngavastram, FarmerMundu, PattuSaree, LangaVoni }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MakeupStyle { Natural, KumkumTilak, FestiveKajalBindi }
+
+#[derive(Component, Clone)]
+struct CharacterProfile {
+    name: &'static str,
+    gender: Gender,
+    age: u8,
+    is_married: bool,
+    spouse_name: Option<&'static str>,
+    skin_index: usize,
+    body_type: BodyType,
+    hair_style: HairStyle,
+    eye_color_index: usize,
+    eyebrow_thickness: f32,
+    makeup: MakeupStyle,
+    dress: SouthIndianDress,
+}
+
+impl CharacterProfile {
+    fn age_stage(&self) -> AgeStage {
+        match self.age {
+            0..=12 => AgeStage::Child,
+            13..=19 => AgeStage::Teen,
+            20..=34 => AgeStage::YoungAdult,
+            _ => AgeStage::Mature,
+        }
+    }
+    fn height_scale(&self) -> f32 {
+        let a = self.age.clamp(5, 45) as f32;
+        if a <= 18.0 { 0.56 + ((a - 5.0) / 13.0) * 0.44 } else { 1.0 }
+    }
+}
+
+#[derive(Component)]
+struct ActivePlayer;
+
+#[derive(Component)]
+struct CharacterPart { owner_gender: Gender, kind: PartKind }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartKind { BodyTorso, HeadSkin, Hair, BindiOrTilak, Eyes, Eyebrows, WeddingGarland, MangalsutraThaali }
+
+const SKIN_TONES: [(f32, f32, f32); 4] = [(0.76, 0.56, 0.42), (0.62, 0.42, 0.30), (0.48, 0.31, 0.21), (0.35, 0.22, 0.15)];
+const EYE_COLORS: [(f32, f32, f32); 3] = [(0.12, 0.08, 0.05), (0.05, 0.05, 0.05), (0.32, 0.22, 0.10)];
+
+fn dress_color(d: SouthIndianDress) -> Color {
+    match d {
+        SouthIndianDress::VeshtiAngavastram => Color::srgb(0.95, 0.92, 0.82),
+        SouthIndianDress::FarmerMundu => Color::srgb(0.75, 0.72, 0.65),
+        SouthIndianDress::PattuSaree => Color::srgb(0.72, 0.12, 0.22),
+        SouthIndianDress::LangaVoni => Color::srgb(0.15, 0.55, 0.35),
+    }
+}
+
+fn hair_color_for_age(age: u8) -> Color {
+    if age >= 38 { Color::srgb(0.24, 0.23, 0.24) } else { Color::srgb(0.06, 0.05, 0.05) }
+}
+
+fn spawn_main_characters(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let arjun = CharacterProfile {
+        name: "Arjun", gender: Gender::Male, age: 25, is_married: false, spouse_name: None,
+        skin_index: 1, body_type: BodyType::Athletic, hair_style: HairStyle::ClassicShort,
+        eye_color_index: 0, eyebrow_thickness: 1.0, makeup: MakeupStyle::KumkumTilak, dress: SouthIndianDress::VeshtiAngavastram,
+    };
+    spawn_character_rig(&mut commands, &mut meshes, &mut materials, arjun, Vec3::new(-2.0, 0.0, 10.0), true);
+
+    let kavya = CharacterProfile {
+        name: "Kavya", gender: Gender::Female, age: 23, is_married: false, spouse_name: None,
+        skin_index: 0, body_type: BodyType::Average, hair_style: HairStyle::JasmineBraid,
+        eye_color_index: 1, eyebrow_thickness: 0.8, makeup: MakeupStyle::FestiveKajalBindi, dress: SouthIndianDress::PattuSaree,
+    };
+    spawn_character_rig(&mut commands, &mut meshes, &mut materials, kavya, Vec3::new(0.5, 0.0, 10.0), false);
+}
+
+fn spawn_character_rig(
+    commands: &mut Commands, meshes: &mut ResMut<Assets<Mesh>>, materials: &mut ResMut<Assets<StandardMaterial>>,
+    profile: CharacterProfile, pos: Vec3, is_active: bool,
+) {
+    let gender = profile.gender;
+    let sc = SKIN_TONES[profile.skin_index];
+    let mut cmd = commands.spawn((profile.clone(), Transform::from_translation(pos).with_scale(Vec3::splat(profile.height_scale())), Visibility::default()));
+    if is_active { cmd.insert(ActivePlayer); }
+    let root = cmd.id();
+
+    commands.spawn((Mesh3d(meshes.add(Capsule3d::new(0.32, 0.95))), MeshMaterial3d(materials.add(StandardMaterial { base_color: dress_color(profile.dress), perceptual_roughness: 0.7, ..default() })), Transform::from_xyz(0.0, 0.95, 0.0), CharacterPart { owner_gender: gender, kind: PartKind::BodyTorso }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Sphere::new(0.24))), MeshMaterial3d(materials.add(StandardMaterial { base_color: Color::srgb(sc.0, sc.1, sc.2), perceptual_roughness: 0.65, ..default() })), Transform::from_xyz(0.0, 1.85, 0.0), CharacterPart { owner_gender: gender, kind: PartKind::HeadSkin }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Sphere::new(0.255))), MeshMaterial3d(materials.add(StandardMaterial { base_color: hair_color_for_age(profile.age), perceptual_roughness: 0.4, ..default() })), Transform::from_xyz(0.0, 1.92, -0.04), CharacterPart { owner_gender: gender, kind: PartKind::Hair }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.18, 0.035, 0.05))), MeshMaterial3d(materials.add(Color::srgb(0.05, 0.05, 0.05))), Transform::from_xyz(0.0, 1.87, 0.21), CharacterPart { owner_gender: gender, kind: PartKind::Eyes }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.20, 0.02, 0.04))), MeshMaterial3d(materials.add(Color::srgb(0.04, 0.03, 0.03))), Transform::from_xyz(0.0, 1.93, 0.22), CharacterPart { owner_gender: gender, kind: PartKind::Eyebrows }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Sphere::new(0.025))), MeshMaterial3d(materials.add(Color::srgb(0.85, 0.08, 0.08))), Transform::from_xyz(0.0, 1.93, 0.24), CharacterPart { owner_gender: gender, kind: PartKind::BindiOrTilak }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Torus::new(0.055, 0.29))), MeshMaterial3d(materials.add(Color::srgb(0.95, 0.45, 0.10))), Transform::from_xyz(0.0, 1.50, 0.04).with_rotation(Quat::from_rotation_x(0.3)), Visibility::Hidden, CharacterPart { owner_gender: gender, kind: PartKind::WeddingGarland }, ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Torus::new(0.02, 0.22))), MeshMaterial3d(materials.add(StandardMaterial { base_color: Color::srgb(0.98, 0.80, 0.18), metallic: 0.9, perceptual_roughness: 0.2, ..default() })), Transform::from_xyz(0.0, 1.56, 0.03), Visibility::Hidden, CharacterPart { owner_gender: gender, kind: PartKind::MangalsutraThaali }, ChildOf(root)));
+}
+
+fn handle_character_switch_and_customize(
+    actions: Res<PendingActions>,
+    mut commands: Commands,
+    mut q_chars: Query<(Entity, &mut CharacterProfile, &mut Transform, Option<&ActivePlayer>), Without<CharacterPart>>,
+    mut q_parts: Query<(&CharacterPart, &mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>), Without<CharacterProfile>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if actions.has(GameAction::SwitchCharacter) {
+        let (mut old, mut next) = (None, None);
+        for (e, _, _, active) in &q_chars {
+            if active.is_some() { old = Some(e); } else { next = Some(e); }
+        }
+        if let (Some(o), Some(n)) = (old, next) {
+            commands.entity(o).remove::<ActivePlayer>();
+            commands.entity(n).insert(ActivePlayer);
+        }
+    }
+
+    let mut updated: Option<CharacterProfile> = None;
+    for (_, mut p, mut tf, active) in &mut q_chars {
+        if active.is_none() { continue; }
+        let mut ch = false;
+        if actions.has(GameAction::CycleSkin) { p.skin_index = (p.skin_index + 1) % SKIN_TONES.len(); ch = true; }
+        if actions.has(GameAction::CycleHair) {
+            p.hair_style = match p.hair_style { HairStyle::ClassicShort => HairStyle::TraditionalBun, HairStyle::TraditionalBun => HairStyle::JasmineBraid, HairStyle::JasmineBraid => HairStyle::ClassicShort };
+            ch = true;
+        }
+        if actions.has(GameAction::CycleBody) {
+            p.body_type = match p.body_type { BodyType::Slim => BodyType::Average, BodyType::Average => BodyType::Athletic, BodyType::Athletic => BodyType::Slim };
+            ch = true;
+        }
+        if actions.has(GameAction::CycleDress) {
+            p.dress = match p.gender {
+                Gender::Male => if p.dress == SouthIndianDress::VeshtiAngavastram { SouthIndianDress::FarmerMundu } else { SouthIndianDress::VeshtiAngavastram },
+                Gender::Female => if p.dress == SouthIndianDress::PattuSaree { SouthIndianDress::LangaVoni } else { SouthIndianDress::PattuSaree },
+            };
+            ch = true;
+        }
+        if actions.has(GameAction::CycleEyesBrows) {
+            p.eye_color_index = (p.eye_color_index + 1) % EYE_COLORS.len();
+            p.eyebrow_thickness = if p.eyebrow_thickness > 1.1 { 0.7 } else { 1.3 };
+            ch = true;
+        }
+        if actions.has(GameAction::CycleMakeup) {
+            p.makeup = match p.makeup { MakeupStyle::Natural => MakeupStyle::KumkumTilak, MakeupStyle::KumkumTilak => MakeupStyle::FestiveKajalBindi, MakeupStyle::FestiveKajalBindi => MakeupStyle::Natural };
+            ch = true;
+        }
+        if actions.has(GameAction::AgeDown) && p.age > 5 { p.age -= 1; ch = true; }
+        if actions.has(GameAction::AgeUp) && p.age < 45 { p.age += 1; ch = true; }
+        if ch { tf.scale = Vec3::splat(p.height_scale()); updated = Some(p.clone()); }
+    }
+
+    if let Some(p) = updated {
+        let sc = SKIN_TONES[p.skin_index];
+        let ec = EYE_COLORS[p.eye_color_index];
+        let hs = if p.age < 13 { 1.16 } else { 1.0 };
+        let broad = if p.age >= 35 { 1.08 } else { 1.0 };
+        for (part, mut tf, mut vis, mh) in &mut q_parts {
+            if part.owner_gender != p.gender { continue; }
+            if let Some(mat) = materials.get_mut(&mh.0) {
+                match part.kind {
+                    PartKind::BodyTorso => {
+                        mat.base_color = dress_color(p.dress);
+                        let w = match p.body_type { BodyType::Slim => 0.85, BodyType::Average => 1.0, BodyType::Athletic => 1.2 } * broad;
+                        tf.scale = Vec3::new(w, 1.0, w);
+                    }
+                    PartKind::HeadSkin => { mat.base_color = Color::srgb(sc.0, sc.1, sc.2); tf.scale = Vec3::splat(hs); }
+                    PartKind::Hair => {
+                        mat.base_color = hair_color_for_age(p.age);
+                        let s = match p.hair_style { HairStyle::ClassicShort => Vec3::ONE, HairStyle::TraditionalBun => Vec3::new(1.1, 1.15, 1.25), HairStyle::JasmineBraid => Vec3::new(1.05, 1.35, 1.2) };
+                        tf.scale = s * hs;
+                    }
+                    PartKind::Eyes => mat.base_color = Color::srgb(ec.0, ec.1, ec.2),
+                    PartKind::Eyebrows => tf.scale.y = p.eyebrow_thickness,
+                    PartKind::BindiOrTilak => *vis = if p.is_married || p.makeup != MakeupStyle::Natural { Visibility::Visible } else { Visibility::Hidden },
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// =========================================================
+// 5. SHADI (VIVAHA), FAMILY & TEMPLE DAY/NIGHT CYCLE
+// =========================================================
+#[derive(Resource, Default, PartialEq)]
+enum MarriageCeremonyState { #[default] Idle, InProgress { timer: f32 }, Completed }
+#[derive(Component)]
+struct WeddingAgni;
+#[derive(Component)]
+struct ChildNpc { name: &'static str, age: u8, follow_offset: Vec3 }
+
+#[derive(Resource)]
+struct FastTimeEnabled(bool);
+#[derive(Resource)]
+struct VillageClock { hour: f32, speed: f32 }
+impl Default for VillageClock { fn default() -> Self { Self { hour: 17.5, speed: 0.25 } } }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TemplePhase { MorningPuja, AfternoonBreak, EveningDarshan, NightAarti, ClosedForNight }
+impl TemplePhase {
+    fn from_hour(h: f32) -> Self {
+        if (6.0..12.0).contains(&h) { TemplePhase::MorningPuja }
+        else if (12.0..16.5).contains(&h) { TemplePhase::AfternoonBreak }
+        else if (16.5..19.5).contains(&h) { TemplePhase::EveningDarshan }
+        else if (19.5..20.5).contains(&h) { TemplePhase::NightAarti }
+        else { TemplePhase::ClosedForNight }
+    }
+    fn is_open(self) -> bool { matches!(self, TemplePhase::MorningPuja | TemplePhase::EveningDarshan | TemplePhase::NightAarti) }
+}
+#[derive(Resource)]
+struct LastTemplePhase(TemplePhase);
+impl Default for LastTemplePhase { fn default() -> Self { Self(TemplePhase::EveningDarshan) } }
+
+#[derive(Component)]
+struct SunLight;
+#[derive(Component)]
+struct AartiLampLight;
+#[derive(Component)]
+struct TempleDoor { side: f32 }
+
+fn handle_shadi_ceremony(
+    time: Res<Time>,
+    actions: Res<PendingActions>,
+    lang: Res<AppLanguage>,
+    clock: Res<VillageClock>,
+    mut notice: ResMut<WorldMessage>,
+    mut marriage_state: ResMut<MarriageCeremonyState>,
+    mut sound_ev: MessageWriter<PlaySoundEvent>,
+    mut q_chars: Query<(&mut CharacterProfile, &mut Transform), (Without<CharacterPart>, Without<WeddingAgni>)>,
+    mut q_parts: Query<(&CharacterPart, &mut Visibility, &MeshMaterial3d<StandardMaterial>), (Without<CharacterProfile>, Without<WeddingAgni>)>,
+    mut q_agni: Query<(&mut Visibility, &mut PointLight), (With<WeddingAgni>, Without<CharacterPart>, Without<CharacterProfile>)>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if actions.has(GameAction::StartShadi) && *marriage_state == MarriageCeremonyState::Idle {
+        if !TemplePhase::from_hour(clock.hour).is_open() {
+            notice.text = Some(match *lang { AppLanguage::Kannada => "ದೇವಸ್ಥಾನ ಮುಚ್ಚಿದೆ!".into(), AppLanguage::Hindi => "मंदिर अभी बंद है! सुबह आइए।".into(), AppLanguage::English => "Temple is closed right now!".into() });
+            return;
+        }
+        let (mut m_age, mut f_age) = (0, 0);
+        for (p, _) in &q_chars {
+            if p.gender == Gender::Male { m_age = p.age; } else { f_age = p.age; }
+        }
+        if m_age < 21 || f_age < 18 {
+            notice.text = Some("Too young for Shadi! Need Male 21+, Female 18+ (use Age+ button).".to_string());
+            return;
+        }
+        for (mut p, mut tf) in &mut q_chars {
+            if p.gender == Gender::Male {
+                p.dress = SouthIndianDress::VeshtiAngavastram;
+                tf.translation = Vec3::new(-1.1, 0.0, -9.5);
+                tf.look_at(Vec3::new(1.1, 0.0, -9.5), Vec3::Y);
+            } else {
+                p.dress = SouthIndianDress::PattuSaree;
+                p.makeup = MakeupStyle::FestiveKajalBindi;
+                tf.translation = Vec3::new(1.1, 0.0, -9.5);
+                tf.look_at(Vec3::new(-1.1, 0.0, -9.5), Vec3::Y);
+            }
+        }
+        for (part, mut vis, mh) in &mut q_parts {
+            if part.kind == PartKind::BodyTorso {
+                if let Some(mat) = materials.get_mut(&mh.0) {
+                    mat.base_color = dress_color(if part.owner_gender == Gender::Male { SouthIndianDress::VeshtiAngavastram } else { SouthIndianDress::PattuSaree });
+                }
+            } else if part.kind == PartKind::WeddingGarland {
+                *vis = Visibility::Visible;
+            }
+        }
+        sound_ev.write(PlaySoundEvent::WeddingShehnai);
+        *marriage_state = MarriageCeremonyState::InProgress { timer: 0.0 };
+        notice.text = Some("Shubh Muhurtham! Shehnai playing for Shadi...".to_string());
+    }
+
+    if let MarriageCeremonyState::InProgress { ref mut timer } = *marriage_state {
+        *timer += time.delta_secs();
+        let flicker = (time.elapsed_secs() * 16.0).sin() * 0.2 + 1.0;
+        for (mut vis, mut light) in &mut q_agni { *vis = Visibility::Visible; light.intensity = 650_000.0 * flicker; }
+        if *timer >= 5.5 {
+            for (mut p, _) in &mut q_chars {
+                p.is_married = true;
+                p.spouse_name = Some(if p.gender == Gender::Male { "Kavya" } else { "Arjun" });
+            }
+            for (part, mut vis, _) in &mut q_parts {
+                if part.owner_gender == Gender::Female && matches!(part.kind, PartKind::MangalsutraThaali | PartKind::BindiOrTilak) {
+                    *vis = Visibility::Visible;
+                }
+            }
+            for (mut vis, mut light) in &mut q_agni { *vis = Visibility::Hidden; light.intensity = 0.0; }
+            sound_ev.write(PlaySoundEvent::TempleBell);
+            *marriage_state = MarriageCeremonyState::Completed;
+            notice.text = Some("Vivaha Sampanna! Arjun & Kavya are married! Tap Child+ to grow family.".to_string());
+        }
+    }
+}
+
+fn handle_family_children(
+    time: Res<Time>,
+    actions: Res<PendingActions>,
+    marriage_state: Res<MarriageCeremonyState>,
+    mut notice: ResMut<WorldMessage>,
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    q_player: Query<&Transform, (With<ActivePlayer>, Without<ChildNpc>)>,
+    mut q_children: Query<(&mut ChildNpc, &mut Transform), Without<ActivePlayer>>,
+) {
+    let count = q_children.iter().count();
+    if actions.has(GameAction::AddChild) {
+        if *marriage_state != MarriageCeremonyState::Completed {
+            notice.text = Some("Complete Temple Shadi first before adding children!".to_string());
+            return;
+        }
+        if count < 2 {
+            let Ok(ptf) = q_player.single() else { return };
+            let (name, col, off) = if count == 0 {
+                ("Karthik", Color::srgb(0.95, 0.78, 0.25), Vec3::new(-1.4, 0.0, 1.4))
+            } else {
+                ("Meera", Color::srgb(0.90, 0.30, 0.55), Vec3::new(1.4, 0.0, 1.4))
+            };
+            let root = commands.spawn((ChildNpc { name, age: 5, follow_offset: off }, Transform::from_translation(ptf.translation + off).with_scale(Vec3::splat(0.55)), Visibility::default())).id();
+            commands.spawn((Mesh3d(meshes.add(Capsule3d::new(0.28, 0.85))), MeshMaterial3d(materials.add(col)), Transform::from_xyz(0.0, 0.85, 0.0), ChildOf(root)));
+            commands.spawn((Mesh3d(meshes.add(Sphere::new(0.25))), MeshMaterial3d(materials.add(Color::srgb(0.66, 0.46, 0.33))), Transform::from_xyz(0.0, 1.72, 0.0), ChildOf(root)));
+            notice.text = Some(format!("Welcome '{}' to the family! Tap Grow to grow up.", name));
+        }
+    }
+    if actions.has(GameAction::GrowChildren) {
+        for (mut c, mut tf) in &mut q_children {
+            if c.age < 18 {
+                c.age += 1;
+                tf.scale = Vec3::splat(0.55 + ((c.age - 5) as f32 / 13.0) * 0.42);
+            }
+        }
+    }
+    if let Ok(ptf) = q_player.single() {
+        for (c, mut tf) in &mut q_children {
+            let target = ptf.translation + c.follow_offset;
+            if tf.translation.distance(target) > 0.4 {
+                tf.translation.x = tf.translation.x.lerp(target.x, time.delta_secs() * 3.0);
+                tf.translation.z = tf.translation.z.lerp(target.z, time.delta_secs() * 3.0);
+                tf.translation.y = (time.elapsed_secs() * 9.0).sin().abs() * 0.09;
+                tf.look_at(Vec3::new(ptf.translation.x, tf.translation.y, ptf.translation.z), Vec3::Y);
+            } else {
+                tf.translation.y = 0.0;
+            }
+        }
+    }
+}
+
+fn update_day_night_and_temple(
+    time: Res<Time>,
+    actions: Res<PendingActions>,
+    mut clock: ResMut<VillageClock>,
+    mut fast_time: ResMut<FastTimeEnabled>,
+    mut last_phase: ResMut<LastTemplePhase>,
+    mut sound_ev: MessageWriter<PlaySoundEvent>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut q_sun: Query<(&mut Transform, &mut DirectionalLight), With<SunLight>>,
+    mut q_aarti: Query<&mut PointLight, With<AartiLampLight>>,
+    mut q_doors: Query<(&TempleDoor, &mut Transform), Without<SunLight>>,
+) {
+    if actions.has(GameAction::ToggleFastTime) { fast_time.0 = !fast_time.0; }
+    clock.hour = (clock.hour + time.delta_secs() * clock.speed * if fast_time.0 { 12.0 } else { 1.0 }) % 24.0;
+    let phase = TemplePhase::from_hour(clock.hour);
+
+    if actions.has(GameAction::RingBell) { sound_ev.write(PlaySoundEvent::TempleBell); }
+    if phase != last_phase.0 {
+        match phase {
+            TemplePhase::NightAarti => { sound_ev.write(PlaySoundEvent::AartiChime); }
+            TemplePhase::ClosedForNight | TemplePhase::MorningPuja => { sound_ev.write(PlaySoundEvent::TempleBell); }
+            _ => {}
+        }
+        last_phase.0 = phase;
+    }
+
+    let day_factor = ((clock.hour - 6.0) / 12.0 * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+    for (mut tf, mut dl) in &mut q_sun {
+        let angle = (clock.hour / 24.0) * TAU - std::f32::consts::FRAC_PI_2;
+        tf.rotation = Quat::from_rotation_x(-angle) * Quat::from_rotation_y(0.4);
+        dl.illuminance = 200.0 + day_factor * 15000.0;
+        dl.color = if clock.hour > 17.0 && clock.hour < 19.5 { Color::srgb(1.0, 0.65, 0.35) } else { Color::srgb(1.0, 0.96, 0.90) };
+    }
+    ambient.brightness = 40.0 + day_factor * 180.0;
+    ambient.color = if day_factor < 0.2 { Color::srgb(0.25, 0.30, 0.55) } else { Color::srgb(0.95, 0.92, 0.85) };
+
+    let flicker = (time.elapsed_secs() * 14.0).sin() * 0.15 + 1.0;
+    for mut lamp in &mut q_aarti {
+        lamp.intensity = match phase {
+            TemplePhase::NightAarti => 900_000.0 * flicker,
+            TemplePhase::EveningDarshan | TemplePhase::MorningPuja => 250_000.0,
+            _ => 15_000.0,
+        };
+    }
+    let door_x = if phase.is_open() { 1.6 } else { 0.55 };
+    for (door, mut tf) in &mut q_doors {
+        tf.translation.x = tf.translation.x.lerp(door.side * door_x, time.delta_secs() * 3.0);
+    }
+}
+
+// =========================================================
+// 6. OPEN WORLD: PICK UP ANYTHING, ANIMALS & TRADITIONAL RIDE
+// =========================================================
+#[derive(Component)]
+struct Grabbable { label: &'static str }
+#[derive(Component)]
+struct CarriedByPlayer;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VehicleKind { BullockCart, WoodenBoat }
+#[derive(Component)]
+struct TraditionalVehicle { kind: VehicleKind }
+#[derive(Component)]
+struct RidingVehicle(Entity);
+
+fn handle_pickup_anything(
+    actions: Res<PendingActions>,
+    mut commands: Commands,
+    mut notice: ResMut<WorldMessage>,
+    q_player: Query<&Transform, (With<ActivePlayer>, Without<CarriedByPlayer>, Without<Grabbable>)>,
+    q_carried: Query<(Entity, &Grabbable), With<CarriedByPlayer>>,
+    q_grabbables: Query<(Entity, &Transform, &Grabbable), (Without<CarriedByPlayer>, Without<ActivePlayer>)>,
+) {
+    if !actions.has(GameAction::GrabOrDrop) { return; }
+    let Ok(ptf) = q_player.single() else { return };
+    if let Some((ent, item)) = q_carried.iter().next() {
+        commands.entity(ent).remove::<CarriedByPlayer>();
+        let dp = ptf.translation + ptf.forward() * 1.4;
+        commands.entity(ent).insert(Transform::from_xyz(dp.x, 0.0, dp.z));
+        notice.text = Some(format!("Dropped: {}", item.label));
+        return;
+    }
+    let mut best: Option<(Entity, f32, &'static str)> = None;
+    for (ent, tf, item) in &q_grabbables {
+        let d = ptf.translation.distance(tf.translation);
+        if d < 3.8 && best.map_or(true, |(_, bd, _)| d < bd) { best = Some((ent, d, item.label)); }
+    }
+    if let Some((ent, _, label)) = best {
+        commands.entity(ent).insert(CarriedByPlayer);
+        notice.text = Some(format!("Picked up: {}! Tap Grab to drop.", label));
+    } else {
+        notice.text = Some("Nothing close to pick up (try pots, logs, coconuts, or animals!).".into());
+    }
+}
+
+fn update_carried_entity_position(
+    q_player: Query<&Transform, (With<ActivePlayer>, Without<CarriedByPlayer>)>,
+    mut q_carried: Query<&mut Transform, (With<CarriedByPlayer>, Without<ActivePlayer>)>,
+) {
+    let Ok(ptf) = q_player.single() else { return };
+    for mut tf in &mut q_carried {
+        tf.translation = ptf.translation + Vec3::new(0.0, 2.0, 0.0) + ptf.forward() * 0.65;
+    }
+}
+
+fn handle_traditional_ride(
+    actions: Res<PendingActions>,
+    mut commands: Commands,
+    mut notice: ResMut<WorldMessage>,
+    q_player: Query<(Entity, &Transform, Option<&RidingVehicle>), (With<ActivePlayer>, Without<TraditionalVehicle>)>,
+    q_vehicles: Query<(Entity, &TraditionalVehicle, &Transform), Without<ActivePlayer>>,
+) {
+    if !actions.has(GameAction::Interact) { return; }
+    let Ok((p_ent, ptf, riding)) = q_player.single() else { return };
+    if riding.is_some() {
+        commands.entity(p_ent).remove::<RidingVehicle>();
+        notice.text = Some("Got off traditional transport.".into());
+        return;
+    }
+    for (v_ent, veh, vtf) in &q_vehicles {
+        if ptf.translation.distance(vtf.translation) < 4.5 {
+            commands.entity(p_ent).insert(RidingVehicle(v_ent));
+            let label = match veh.kind { VehicleKind::BullockCart => "Bailgadi (Bullock Cart)", VehicleKind::WoodenBoat => "Lakdi ki Naav (Wooden Boat)" };
+            notice.text = Some(format!("Riding {}! Tap Talk/Ride again to exit.", label));
+            return;
+        }
+    }
+}
+
+fn sync_ridden_vehicle(
+    q_player: Query<(&Transform, &RidingVehicle), (With<ActivePlayer>, Without<TraditionalVehicle>)>,
+    mut q_vehicles: Query<&mut Transform, (With<TraditionalVehicle>, Without<ActivePlayer>)>,
+) {
+    let Ok((ptf, riding)) = q_player.single() else { return };
+    if let Ok(mut vtf) = q_vehicles.get_mut(riding.0) {
+        vtf.translation = Vec3::new(ptf.translation.x, 0.25, ptf.translation.z);
+        vtf.rotation = ptf.rotation;
+    }
+}
+
+#[derive(Component)]
+struct Animal { home_pos: Vec3, roam_radius: f32, speed: f32, phase: f32 }
+
+fn spawn_traditional_animals(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    spawn_quadruped(&mut commands, &mut meshes, &mut materials, "Gai (Cow)", Vec3::new(18.0, 0.0, 12.0), 6.0, 0.35, Color::srgb(0.92, 0.90, 0.86), 1.0);
+    spawn_quadruped(&mut commands, &mut meshes, &mut materials, "Bakri (Goat)", Vec3::new(-8.0, 0.0, 16.0), 5.0, 0.55, Color::srgb(0.45, 0.35, 0.25), 0.55);
+    spawn_quadruped(&mut commands, &mut meshes, &mut materials, "Kutta (Dog)", Vec3::new(-12.0, 0.0, 6.0), 7.0, 0.75, Color::srgb(0.65, 0.42, 0.20), 0.48);
+    spawn_bird(&mut commands, &mut meshes, &mut materials, "Murgi (Hen)", Vec3::new(-16.0, 0.0, 12.0), 3.0, Color::srgb(0.85, 0.35, 0.15), 0.35);
+    spawn_quadruped(&mut commands, &mut meshes, &mut materials, "Hiran (Deer)", Vec3::new(56.0, 0.0, -32.0), 12.0, 0.85, Color::srgb(0.74, 0.48, 0.22), 0.85);
+    spawn_quadruped(&mut commands, &mut meshes, &mut materials, "Bandar (Monkey)", Vec3::new(48.0, 0.0, -45.0), 8.0, 1.1, Color::srgb(0.50, 0.38, 0.28), 0.45);
+    spawn_bird(&mut commands, &mut meshes, &mut materials, "Mor (Peacock)", Vec3::new(66.0, 0.0, -24.0), 6.0, Color::srgb(0.10, 0.42, 0.78), 0.70);
+}
+
+fn spawn_quadruped(commands: &mut Commands, meshes: &mut ResMut<Assets<Mesh>>, materials: &mut ResMut<Assets<StandardMaterial>>, label: &'static str, pos: Vec3, roam: f32, speed: f32, color: Color, scale: f32) {
+    let root = commands.spawn((Animal { home_pos: pos, roam_radius: roam, speed, phase: pos.x * 0.3 }, Grabbable { label }, Transform::from_translation(pos).with_scale(Vec3::splat(scale)), Visibility::default())).id();
+    let mat = materials.add(color);
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.7, 0.55, 1.3))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.0, 0.72, 0.0), ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Sphere::new(0.28))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.0, 1.05, 0.72), ChildOf(root)));
+    for (lx, lz) in [(-0.22, 0.42), (0.22, 0.42), (-0.22, -0.42), (0.22, -0.42)] {
+        commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.08, 0.5))), MeshMaterial3d(mat.clone()), Transform::from_xyz(lx, 0.25, lz), ChildOf(root)));
+    }
+}
+
+fn spawn_bird(commands: &mut Commands, meshes: &mut ResMut<Assets<Mesh>>, materials: &mut ResMut<Assets<StandardMaterial>>, label: &'static str, pos: Vec3, roam: f32, color: Color, scale: f32) {
+    let root = commands.spawn((Animal { home_pos: pos, roam_radius: roam, speed: 0.9, phase: pos.z * 0.2 }, Grabbable { label }, Transform::from_translation(pos).with_scale(Vec3::splat(scale)), Visibility::default())).id();
+    let mat = materials.add(color);
+    commands.spawn((Mesh3d(meshes.add(Sphere::new(0.42))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.0, 0.55, 0.0), ChildOf(root)));
+    commands.spawn((Mesh3d(meshes.add(Cone::new(0.25, 0.9))), MeshMaterial3d(mat), Transform::from_xyz(0.0, 0.72, -0.6).with_rotation(Quat::from_rotation_x(-1.1)), ChildOf(root)));
+}
+
+fn animate_and_roam_animals(time: Res<Time>, mut q_animals: Query<(&Animal, &mut Transform), Without<CarriedByPlayer>>) {
+    let t = time.elapsed_secs();
+    for (a, mut tf) in &mut q_animals {
+        let ang = t * a.speed + a.phase;
+        let nx = a.home_pos.x + ang.cos() * a.roam_radius;
+        let nz = a.home_pos.z + (ang * 0.7).sin() * a.roam_radius;
+        let look = Vec3::new(nx, 0.0, nz);
+        if tf.translation.distance(look) > 0.02 { tf.look_at(look, Vec3::Y); }
+        tf.translation = Vec3::new(nx, (t * 7.0 + a.phase).sin().abs() * 0.06, nz);
+    }
+}
+
+// =========================================================
+// 7. VILLAGERS + OPEN-WORLD MAP (Houses, Jungle, Khet, Nadi, Mandir)
+// =========================================================
+#[derive(Component)]
+struct Villager { role: &'static str, home_pos: Vec3, patrol_radius: f32, phase_offset: f32 }
+#[derive(Component)]
+struct WaterFlow;
+
+fn spawn_villagers(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    for (role, pos, r, col) in [
+        ("Pujari", Vec3::new(2.2, 0.0, -10.5), 0.8, Color::srgb(0.95, 0.55, 0.12)),
+        ("Farmer", Vec3::new(20.0, 0.0, 16.0), 5.0, Color::srgb(0.82, 0.80, 0.72)),
+        ("Villager", Vec3::new(-14.0, 0.0, 4.5), 3.5, Color::srgb(0.32, 0.55, 0.72)),
+    ] {
+        let root = commands.spawn((Villager { role, home_pos: pos, patrol_radius: r, phase_offset: pos.x }, Transform::from_translation(pos), Visibility::default())).id();
+        commands.spawn((Mesh3d(meshes.add(Capsule3d::new(0.3, 0.9))), MeshMaterial3d(materials.add(col)), Transform::from_xyz(0.0, 0.9, 0.0), ChildOf(root)));
+        commands.spawn((Mesh3d(meshes.add(Sphere::new(0.23))), MeshMaterial3d(materials.add(Color::srgb(0.55, 0.36, 0.25))), Transform::from_xyz(0.0, 1.8, 0.0), ChildOf(root)));
+    }
+}
+
+fn animate_and_patrol_villagers(time: Res<Time>, marriage: Res<MarriageCeremonyState>, mut q_npcs: Query<(&Villager, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (npc, mut tf) in &mut q_npcs {
+        if matches!(*marriage, MarriageCeremonyState::InProgress { .. }) {
+            let target = if npc.role == "Pujari" { Vec3::new(0.0, 0.0, -11.5) } else { Vec3::new(3.2, 0.0, -8.5) };
+            tf.translation = tf.translation.lerp(target, time.delta_secs() * 2.5);
+            tf.look_at(Vec3::new(0.0, 0.0, -9.5), Vec3::Y);
+        } else {
+            let angle = t * 0.4 + npc.phase_offset;
+            tf.translation = Vec3::new(npc.home_pos.x + angle.cos() * npc.patrol_radius, (t * 6.0).sin().abs() * 0.06, npc.home_pos.z + angle.sin() * npc.patrol_radius);
+        }
+    }
+}
+
+fn interact_with_villagers(
+    actions: Res<PendingActions>,
+    lang: Res<AppLanguage>,
+    clock: Res<VillageClock>,
+    mut notice: ResMut<WorldMessage>,
+    q_player: Query<(&Transform, &CharacterProfile, Option<&RidingVehicle>), With<ActivePlayer>>,
+    q_npcs: Query<(&Villager, &Transform)>,
+    q_children: Query<&ChildNpc>,
+) {
+    if !actions.has(GameAction::Interact) { return; }
+    let Ok((ptf, profile, riding)) = q_player.single() else { return };
+    if riding.is_some() { return; }
+    let status = if TemplePhase::from_hour(clock.hour).is_open() { "OPEN" } else { "CLOSED" };
+    let kids = q_children.iter().count();
+    for (npc, ntf) in &q_npcs {
+        if ptf.translation.distance(ntf.translation) < 6.5 {
+            notice.text = Some(format!("[{}] {}", npc.role, get_villager_dialogue(*lang, npc.role, status, profile.is_married, profile.age, kids)));
+            return;
+        }
+    }
+}
+
+fn spawn_village_world(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    commands.spawn((DirectionalLight { illuminance: 10_000.0, shadow_maps_enabled: !cfg!(any(target_os = "android", target_os = "ios")), ..default() }, Transform::from_xyz(20.0, 35.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y), SunLight));
+    commands.spawn((Mesh3d(meshes.add(Plane3d::default().mesh().size(320.0, 320.0))), MeshMaterial3d(materials.add(StandardMaterial { base_color: Color::srgb(0.26, 0.42, 0.18), perceptual_roughness: 0.92, ..default() }))));
+
+    let water_mat = materials.add(StandardMaterial { base_color: Color::srgba(0.10, 0.42, 0.55, 0.92), perceptual_roughness: 0.15, ..default() });
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(22.0, 0.25, 280.0))), MeshMaterial3d(water_mat.clone()), Transform::from_xyz(-38.0, 0.05, 0.0), WaterFlow));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(65.0, 0.22, 4.5))), MeshMaterial3d(water_mat), Transform::from_xyz(-5.0, 0.04, 24.0), WaterFlow));
+
+    let field_mat = materials.add(Color::srgb(0.32, 0.62, 0.16));
+    let paddy_mat = materials.add(Color::srgb(0.88, 0.72, 0.22));
+    for i in 0..4 {
+        let (fx, fz) = (24.0 + (i % 2) as f32 * 22.0, 20.0 + (i / 2) as f32 * 20.0);
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(18.0, 0.12, 16.0))), MeshMaterial3d(field_mat.clone()), Transform::from_xyz(fx, 0.06, fz)));
+        commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.4, 0.6))), MeshMaterial3d(paddy_mat.clone()), Transform::from_xyz(fx - 2.0, 0.35, fz), Grabbable { label: "Dhaan (Paddy)" }));
+    }
+
+    let (trunk_mat, leaf_mat, coco_mat) = (materials.add(Color::srgb(0.38, 0.26, 0.16)), materials.add(Color::srgb(0.12, 0.48, 0.14)), materials.add(Color::srgb(0.28, 0.45, 0.14)));
+    for s in [Vec3::new(-22.0, 0.0, 12.0), Vec3::new(-24.0, 0.0, -8.0), Vec3::new(14.0, 0.0, 14.0), Vec3::new(28.0, 0.0, -14.0)] {
+        commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.28, 8.0))), MeshMaterial3d(trunk_mat.clone()), Transform::from_xyz(s.x, 4.0, s.z)));
+        commands.spawn((Mesh3d(meshes.add(Cone::new(2.4, 1.8))), MeshMaterial3d(leaf_mat.clone()), Transform::from_xyz(s.x, 8.2, s.z)));
+        commands.spawn((Mesh3d(meshes.add(Sphere::new(0.22))), MeshMaterial3d(coco_mat.clone()), Transform::from_xyz(s.x + 1.0, 0.22, s.z), Grabbable { label: "Nariyal" }));
+    }
+
+    // Jungle Zone
+    let (jt_mat, jc_mat, log_mat) = (materials.add(Color::srgb(0.28, 0.18, 0.10)), materials.add(Color::srgb(0.07, 0.32, 0.10)), materials.add(Color::srgb(0.36, 0.22, 0.12)));
+    for ix in 0..5 {
+        for iz in 0..5 {
+            let (tx, tz) = (44.0 + ix as f32 * 10.5 + ((iz % 2) as f32 * 3.5), -62.0 + iz as f32 * 11.0);
+            commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.45, 7.0))), MeshMaterial3d(jt_mat.clone()), Transform::from_xyz(tx, 3.5, tz)));
+            commands.spawn((Mesh3d(meshes.add(Sphere::new(3.1))), MeshMaterial3d(jc_mat.clone()), Transform::from_xyz(tx, 7.6, tz)));
+        }
+    }
+    for lx in [48.0, 60.0] {
+        commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.25, 1.8))), MeshMaterial3d(log_mat.clone()), Transform::from_xyz(lx, 0.25, -30.0).with_rotation(Quat::from_rotation_z(1.57)), Grabbable { label: "Jungle Wood" }));
+    }
+
+    // Enterable Village Houses
+    let (wall_mat, roof_mat, floor_mat, pot_mat, wood_mat) = (
+        materials.add(Color::srgb(0.92, 0.86, 0.74)), materials.add(Color::srgb(0.68, 0.24, 0.14)),
+        materials.add(Color::srgb(0.55, 0.42, 0.30)), materials.add(Color::srgb(0.72, 0.34, 0.18)), materials.add(Color::srgb(0.42, 0.25, 0.12)),
+    );
+    for hp in [Vec3::new(-14.0, 0.0, 0.0), Vec3::new(-14.0, 0.0, 18.0), Vec3::new(15.0, 0.0, 2.0)] {
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(8.0, 0.16, 7.0))), MeshMaterial3d(floor_mat.clone()), Transform::from_xyz(hp.x, 0.08, hp.z)));
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(8.0, 3.6, 0.35))), MeshMaterial3d(wall_mat.clone()), Transform::from_xyz(hp.x, 1.8, hp.z - 3.3)));
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.35, 3.6, 7.0))), MeshMaterial3d(wall_mat.clone()), Transform::from_xyz(hp.x - 3.8, 1.8, hp.z)));
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.35, 3.6, 7.0))), MeshMaterial3d(wall_mat.clone()), Transform::from_xyz(hp.x + 3.8, 1.8, hp.z)));
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(2.4, 3.6, 0.35))), MeshMaterial3d(wall_mat.clone()), Transform::from_xyz(hp.x - 2.8, 1.8, hp.z + 3.3)));
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(2.4, 3.6, 0.35))), MeshMaterial3d(wall_mat.clone()), Transform::from_xyz(hp.x + 2.8, 1.8, hp.z + 3.3)));
+        commands.spawn((Mesh3d(meshes.add(Cone::new(6.2, 2.4))), MeshMaterial3d(roof_mat.clone()), Transform::from_xyz(hp.x, 4.8, hp.z)));
+        commands.spawn((Mesh3d(meshes.add(Cuboid::new(1.3, 0.35, 2.2))), MeshMaterial3d(wood_mat.clone()), Transform::from_xyz(hp.x - 1.8, 0.25, hp.z - 1.2)));
+        commands.spawn((Mesh3d(meshes.add(Sphere::new(0.32))), MeshMaterial3d(pot_mat.clone()), Transform::from_xyz(hp.x + 2.0, 0.40, hp.z - 1.5), Grabbable { label: "Mitti ka Matka" }));
+    }
+
+    // Traditional Vehicles (Bailgadi & Wooden Boat)
+    let cart = commands.spawn((TraditionalVehicle { kind: VehicleKind::BullockCart }, Transform::from_xyz(4.0, 0.25, 6.0), Visibility::default())).id();
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(1.8, 0.3, 2.8))), MeshMaterial3d(wood_mat.clone()), Transform::from_xyz(0.0, 0.55, 0.0), ChildOf(cart)));
+    commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.65, 0.15))), MeshMaterial3d(wood_mat.clone()), Transform::from_xyz(-1.0, 0.45, 0.0).with_rotation(Quat::from_rotation_z(1.57)), ChildOf(cart)));
+    commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.65, 0.15))), MeshMaterial3d(wood_mat.clone()), Transform::from_xyz(1.0, 0.45, 0.0).with_rotation(Quat::from_rotation_z(1.57)), ChildOf(cart)));
+
+    let boat = commands.spawn((TraditionalVehicle { kind: VehicleKind::WoodenBoat }, Transform::from_xyz(-29.0, 0.20, 4.0), Visibility::default())).id();
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(1.6, 0.45, 4.2))), MeshMaterial3d(wood_mat), Transform::from_xyz(0.0, 0.18, 0.0), ChildOf(boat)));
+
+    // Mandir, Murti & Doors
+    let (stone_mat, gold_mat, door_mat) = (
+        materials.add(Color::srgb(0.58, 0.54, 0.48)),
+        materials.add(StandardMaterial { base_color: Color::srgb(0.95, 0.76, 0.20), metallic: 0.85, perceptual_roughness: 0.25, ..default() }),
+        materials.add(Color::srgb(0.32, 0.16, 0.06)),
+    );
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(12.0, 0.6, 12.0))), MeshMaterial3d(stone_mat.clone()), Transform::from_xyz(0.0, 0.3, -18.0)));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.8, 5.0, 10.0))), MeshMaterial3d(stone_mat.clone()), Transform::from_xyz(-4.6, 3.1, -18.0)));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(0.8, 5.0, 10.0))), MeshMaterial3d(stone_mat.clone()), Transform::from_xyz(4.6, 3.1, -18.0)));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(10.0, 5.0, 0.8))), MeshMaterial3d(stone_mat.clone()), Transform::from_xyz(0.0, 3.1, -22.6)));
+    commands.spawn((Mesh3d(meshes.add(Cone::new(4.2, 6.5))), MeshMaterial3d(stone_mat), Transform::from_xyz(0.0, 8.5, -18.0)));
+    commands.spawn((Mesh3d(meshes.add(Cylinder::new(0.65, 2.2))), MeshMaterial3d(Color::srgb(0.12, 0.12, 0.14)), Transform::from_xyz(0.0, 1.7, -20.5)));
+    commands.spawn((Mesh3d(meshes.add(Cone::new(0.45, 0.9))), MeshMaterial3d(gold_mat), Transform::from_xyz(0.0, 3.2, -20.5)));
+    commands.spawn((PointLight { color: Color::srgb(1.0, 0.62, 0.20), intensity: 250_000.0, range: 25.0, shadow_maps_enabled: false, ..default() }, Transform::from_xyz(0.0, 2.6, -19.0), AartiLampLight));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(1.1, 4.2, 0.25))), MeshMaterial3d(door_mat.clone()), Transform::from_xyz(-1.6, 2.7, -13.0), TempleDoor { side: -1.0 }));
+    commands.spawn((Mesh3d(meshes.add(Cuboid::new(1.1, 4.2, 0.25))), MeshMaterial3d(door_mat), Transform::from_xyz(1.6, 2.7, -13.0), TempleDoor { side: 1.0 }));
+    commands.spawn((Mesh3d(meshes.add(Cone::new(0.45, 0.8))), MeshMaterial3d(StandardMaterial { base_color: Color::srgb(1.0, 0.45, 0.05), emissive: LinearRgba::rgb(4.0, 1.5, 0.1), ..default() }), PointLight { color: Color::srgb(1.0, 0.50, 0.12), intensity: 0.0, range: 18.0, shadow_maps_enabled: false, ..default() }, Transform::from_xyz(0.0, 0.4, -9.5), Visibility::Hidden, WeddingAgni));
+}
+
+fn animate_river_water(time: Res<Time>, mut q_water: Query<&mut Transform, With<WaterFlow>>) {
+    let t = time.elapsed_secs();
+    for mut tf in &mut q_water { tf.translation.y = 0.05 + (t * 2.2).sin() * 0.025; }
+}
+
+fn load_optional_glb_models(mut commands: Commands, asset_server: Res<AssetServer>) {
+    if Path::new("assets/models/mandir_extra.glb").exists() {
+        commands.spawn((SceneRoot(asset_server.load("models/mandir_extra.glb#Scene0")), Transform::from_xyz(0.0, 0.0, -18.0)));
+    }
+}
+
+// =========================================================
+// 8. MAIN APP ENTRY (Mobile + Desktop)
+// =========================================================
+#[derive(Component)]
+struct MainCamera;
+#[derive(Component)]
+struct HudText;
+
+#[bevy_main]
+pub fn main() { run_game(); }
+
+pub fn run_game() {
+    let primary_window = {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        { Window { title: "Kaveri Grama".to_string(), resizable: false, ..default() } }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        { Window { title: "Kaveri Grama - Open World 3D".to_string(), resolution: WindowResolution::new(1280, 720), ..default() } }
+    };
+
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin { primary_window: Some(primary_window), ..default() }))
+        .add_message::<PlaySoundEvent>()
+        .insert_resource(AppLanguage::Hindi)
+        .insert_resource(VillageClock::default())
+        .insert_resource(FastTimeEnabled(false))
+        .insert_resource(LastTemplePhase::default())
+        .insert_resource(WorldMessage::default())
+        .insert_resource(MarriageCeremonyState::default())
+        .insert_resource(PendingActions::default())
+        .insert_resource(VirtualJoystick::default())
+        .add_systems(Startup, (setup_camera_and_ui, spawn_mobile_controls_ui, setup_procedural_audio, spawn_village_world, spawn_main_characters, spawn_villagers, spawn_traditional_animals, load_optional_glb_models))
+        .add_systems(Update, (collect_keyboard_actions, update_virtual_joystick, move_active_player, sync_ridden_vehicle, handle_pickup_anything, update_carried_entity_position, handle_traditional_ride, follow_camera, handle_character_switch_and_customize).chain())
+        .add_systems(Update, (handle_shadi_ceremony, handle_family_children, update_day_night_and_temple, animate_and_patrol_villagers, animate_and_roam_animals, animate_river_water, interact_with_villagers, handle_sound_events, update_river_water_volume, switch_language_and_update_hud))
+        .add_systems(PostUpdate, clear_pending_actions)
+        .run();
+}
+
+fn setup_camera_and_ui(mut commands: Commands) {
+    let mut cam = commands.spawn((Camera3d::default(), Transform::from_xyz(0.0, 6.0, 18.0).looking_at(Vec3::new(0.0, 1.5, 0.0), Vec3::Y), MainCamera));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    cam.insert(Msaa::Off);
+
+    commands.spawn((
+        Node { position_type: PositionType::Absolute, left: Val::Px(12.0), top: Val::Px(12.0), max_width: Val::Percent(60.0), padding: UiRect::all(Val::Px(10.0)), border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(10.0))), ..default() },
+        BackgroundColor(Color::srgba(0.05, 0.05, 0.08, 0.72)),
+        children![(Text::new("Loading..."), TextFont { font_size: FontSize::Px(13.0), ..default() }, TextColor(Color::WHITE), HudText)],
+    ));
+}
+
+fn move_active_player(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    joystick: Res<VirtualJoystick>,
+    marriage: Res<MarriageCeremonyState>,
+    mut q_player: Query<(&mut Transform, Option<&RidingVehicle>), (With<ActivePlayer>, Without<CharacterPart>, Without<Villager>, Without<MainCamera>, Without<ChildNpc>, Without<CarriedByPlayer>)>,
+) {
+    if matches!(*marriage, MarriageCeremonyState::InProgress { .. }) { return; }
+    let Ok((mut tf, riding)) = q_player.single_mut() else { return };
+    let mut dir = Vec3::new(joystick.axis.x, 0.0, joystick.axis.y);
+    if keys.pressed(KeyCode::KeyW) { dir.z -= 1.0; }
+    if keys.pressed(KeyCode::KeyS) { dir.z += 1.0; }
+    if keys.pressed(KeyCode::KeyA) { dir.x -= 1.0; }
+    if keys.pressed(KeyCode::KeyD) { dir.x += 1.0; }
+    if dir.length_squared() > 0.01 {
+        let clamped = if dir.length() > 1.0 { dir.normalize() } else { dir };
+        tf.translation += clamped * if riding.is_some() { 11.5 } else { 7.5 } * time.delta_secs();
+        tf.look_to(dir.normalize(), Vec3::Y);
+    }
+}
+
+fn follow_camera(time: Res<Time>, q_player: Query<&Transform, With<ActivePlayer>>, mut q_cam: Query<&mut Transform, (With<MainCamera>, Without<ActivePlayer>)>) {
+    let Ok(ptf) = q_player.single() else { return };
+    let Ok(mut ctf) = q_cam.single_mut() else { return };
+    ctf.translation = ctf.translation.lerp(ptf.translation + Vec3::new(0.0, 5.5, 11.5), time.delta_secs() * 5.0);
+    ctf.look_at(ptf.translation + Vec3::new(0.0, 1.5, 0.0), Vec3::Y);
+}
+
+fn switch_language_and_update_hud(
+    actions: Res<PendingActions>,
+    mut lang: ResMut<AppLanguage>,
+    clock: Res<VillageClock>,
+    fast_time: Res<FastTimeEnabled>,
+    notice: Res<WorldMessage>,
+    q_player: Query<&CharacterProfile, With<ActivePlayer>>,
+    q_children: Query<&ChildNpc>,
+    mut q_hud: Query<&mut Text, With<HudText>>,
+) {
+    if actions.has(GameAction::SwitchLanguage) { *lang = lang.next(); }
+    let Ok(mut text) = q_hud.single_mut() else { return };
+    let Ok(p) = q_player.single() else { return };
+    let phase = TemplePhase::from_hour(clock.hour);
+    let kids: Vec<String> = q_children.iter().map(|c| format!("{}({}y)", c.name, c.age)).collect();
+    let msg = notice.text.as_deref().unwrap_or("Open World: Enter houses, explore jungle, Grab pots/animals, Ride Bailgadi/Boat!");
+    text.0 = format!(
+        "{} | {:02}:{:02}{} | Mandir: {:?}\n{} ({:?}) | Age: {} ({:?}) | {} | Kids: {}\nDress: {:?} | Hair: {:?} | Body: {:?}\n{}",
+        lang.label(), clock.hour.floor() as u32, (clock.hour.fract() * 60.0) as u32, if fast_time.0 { " [FAST]" } else { "" },
+        phase, p.name, p.gender, p.age, p.age_stage(), p.spouse_name.unwrap_or("Unmarried"),
+        if kids.is_empty() { "None".into() } else { kids.join(", ") }, p.dress, p.hair_style, p.body_type, msg
+    );
+}
