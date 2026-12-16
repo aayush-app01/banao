@@ -1,0 +1,3 @@
+fn main() {
+    kaveri_grama::run_game();
+}
